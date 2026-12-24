@@ -62,7 +62,7 @@ type project struct {
 	version  int
 	indexing bool
 	kick     chan struct{}
-	lsp      *lspClient
+	lsp      map[string]*lspClient // Running language servers by language
 	lspMu    sync.Mutex
 	stopped  chan struct{}
 	started  sync.Once
@@ -72,7 +72,7 @@ type project struct {
 }
 
 func newProject(cfg *projectConfig, srv *server) *project {
-	p := &project{cfg: cfg, srv: srv, dirs: map[string][]entry{}, stats: map[string]fileStat{}, gen: map[string]genCache{}, state: "not indexed", kick: make(chan struct{}, 1), stopped: make(chan struct{})}
+	p := &project{cfg: cfg, srv: srv, dirs: map[string][]entry{}, stats: map[string]fileStat{}, gen: map[string]genCache{}, lsp: map[string]*lspClient{}, state: "not indexed", kick: make(chan struct{}, 1), stopped: make(chan struct{})}
 	return p
 }
 
@@ -99,9 +99,9 @@ func (p *project) rootGit() gitInfo {
 func (p *project) stop() {
 	close(p.stopped)
 	p.lspMu.Lock()
-	if p.lsp != nil {
-		p.lsp.shutdown()
-		p.lsp = nil
+	for lang, l := range p.lsp {
+		l.shutdown()
+		delete(p.lsp, lang)
 	}
 	p.lspMu.Unlock()
 }
@@ -233,7 +233,7 @@ func (p *project) index() {
 						en.Ignored, en.Reason = true, "generated"
 					}
 				}
-			case !isDir && (e.Name() == "go.mod" || e.Name() == "go.work" || e.Name() == "go.sum"):
+			case !isDir && languageID(e.Name()) != "":
 				if fi, err := e.Info(); err == nil {
 					stats[crel] = fileStat{fi.ModTime(), fi.Size()}
 				}
@@ -268,30 +268,36 @@ func (p *project) index() {
 	}
 }
 
-// notifyChanges tells gopls about Go files that changed on disk since the last index.
+// notifyChanges tells the running language servers about their files that changed on disk
+// since the last index.
 func (p *project) notifyChanges(old, cur map[string]fileStat) {
 	p.lspMu.Lock()
-	l := p.lsp
+	servers := make([]*lspClient, 0, len(p.lsp))
+	for _, l := range p.lsp {
+		servers = append(servers, l)
+	}
 	p.lspMu.Unlock()
-	if l == nil {
-		return
-	}
-	var changes []fileEvent
-	for rel, st := range cur {
-		o, ok := old[rel]
-		if !ok {
-			changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 1})
-		} else if o != st {
-			changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 2})
+	for _, l := range servers {
+		var changes []fileEvent
+		for rel, st := range cur {
+			if !l.srv.watches(rel) {
+				continue
+			}
+			o, ok := old[rel]
+			if !ok {
+				changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 1})
+			} else if o != st {
+				changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 2})
+			}
 		}
-	}
-	for rel := range old {
-		if _, ok := cur[rel]; !ok {
-			changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 3})
+		for rel := range old {
+			if _, ok := cur[rel]; !ok && l.srv.watches(rel) {
+				changes = append(changes, fileEvent{URI: pathToURI(filepath.Join(p.cfg.Path, rel)), Type: 3})
+			}
 		}
-	}
-	if len(changes) > 0 {
-		l.notify("workspace/didChangeWatchedFiles", map[string]any{"changes": changes})
+		if len(changes) > 0 {
+			l.notify("workspace/didChangeWatchedFiles", map[string]any{"changes": changes})
+		}
 	}
 }
 
@@ -462,43 +468,38 @@ func (p *project) status() (state string, version, files int) {
 	return p.state, p.version, len(p.files)
 }
 
-// gopls returns the running gopls for this project, starting it if needed.
-func (p *project) gopls() (*lspClient, error) {
+// server returns the project's running language server ls, starting it if needed.
+func (p *project) server(ls *langServer) (*lspClient, error) {
 	p.lspMu.Lock()
 	defer p.lspMu.Unlock()
-	if p.lsp != nil && !p.lsp.isDead() {
-		p.lsp.touch()
-		return p.lsp, nil
+	if l := p.lsp[ls.lang]; l != nil && !l.isDead() {
+		l.touch()
+		return l, nil
 	}
-	var env []string
-	if gw := syntheticGoWork(p.cfg.ID, p.cfg.Path); gw != "" {
-		env = append(env, "GOWORK="+gw)
-		slog.Info("using generated go.work", "project", p.cfg.ID, "gowork", gw)
-	}
-	l, err := startGopls(p.cfg.Path, env...)
+	l, err := startServer(ls, p.cfg.Path, ls.env(p)...)
 	if err != nil {
 		return nil, err
 	}
-	p.lsp = l
-	go p.srv.limitGopls(p)
+	p.lsp[ls.lang] = l
+	go p.srv.limitServers(p, ls)
 	return l, nil
 }
 
-func (p *project) goplsIfRunning() *lspClient {
+func (p *project) serverIfRunning(ls *langServer) *lspClient {
 	p.lspMu.Lock()
 	defer p.lspMu.Unlock()
-	if p.lsp != nil && !p.lsp.isDead() {
-		return p.lsp
+	if l := p.lsp[ls.lang]; l != nil && !l.isDead() {
+		return l
 	}
 	return nil
 }
 
-func (p *project) stopGopls() {
+func (p *project) stopServer(ls *langServer) {
 	p.lspMu.Lock()
 	defer p.lspMu.Unlock()
-	if p.lsp != nil {
-		slog.Info("stopping gopls", "project", p.cfg.ID)
-		p.lsp.shutdown()
-		p.lsp = nil
+	if l := p.lsp[ls.lang]; l != nil {
+		slog.Info("stopping "+ls.name, "project", p.cfg.ID)
+		l.shutdown()
+		delete(p.lsp, ls.lang)
 	}
 }

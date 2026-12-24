@@ -1,5 +1,5 @@
 'use strict';
-// Codebrowse: read-only, IntelliJ-flavoured code browser backed by gopls.
+// Codebrowse: read-only, IntelliJ-flavoured code browser backed by language servers (gopls, kotlin-lsp).
 
 const $ = (s, el = document) => el.querySelector(s);
 let LH = 20; // line height in px; follows the editor font size (zoom)
@@ -63,7 +63,7 @@ function fileIcon(name) {
   if (name.endsWith('.go')) return ICON.go;
   if (/\.(md|markdown)$/i.test(name)) return ICON.md;
   if (/^(go\.mod|go\.sum|go\.work|go\.work\.sum|Makefile|Dockerfile)$|\.(ya?ml|toml|json|ini|conf|cfg|env)$/i.test(name)) return ICON.cfg;
-  if (/\.(ts|tsx|js|jsx|mjs|py|sh|bash|zsh|proto|sql|rs|c|h|cpp|java|css|html)$/i.test(name)) return ICON.code;
+  if (/\.(ts|tsx|js|jsx|mjs|py|sh|bash|zsh|proto|sql|rs|c|h|cpp|java|kt|kts|css|html)$/i.test(name)) return ICON.code;
   return ICON.file;
 }
 
@@ -76,132 +76,11 @@ function projectColor(name) {
 const gitBadge = (branch, dirty) => branch ? `<span class="tbranch">${esc(branch)}</span>${dirty ? '<span class="tdirty" title="Uncommitted changes">★</span>' : ''}` : '';
 const projectInitials = n => (n.replace(/[^A-Za-z0-9]/g, ' ').trim().split(/\s+/).map(w => w[0]).join('').slice(0, 2) || '?').toUpperCase();
 
-// ---------------------------------------------------------------- lexers
-
-const GO_KW = new Set('break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var'.split(' '));
-const GO_CONST = new Set(['true', 'false', 'nil', 'iota']);
-const GO_BT = new Set('bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any comparable'.split(' '));
-const NUM_RE = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*\.?[0-9_]*(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)i?/;
-const isIdStart = c => /[A-Za-z_À-￿]/.test(c);
-const isIdPart = c => /[A-Za-z0-9_À-￿]/.test(c);
-
-function lexGo(lines) {
-  const out = [];
-  let st = null;
-  for (const line of lines) {
-    const toks = [];
-    const n = line.length;
-    let i = 0, prev = '';
-    while (i < n) {
-      if (st === 'bc') { const e = line.indexOf('*/', i); if (e < 0) { toks.push([i, n, 'cm']); i = n; } else { toks.push([i, e + 2, 'cm']); i = e + 2; st = null; } continue; }
-      if (st === 'raw') { const e = line.indexOf('`', i); if (e < 0) { toks.push([i, n, 'str']); i = n; } else { toks.push([i, e + 1, 'str']); i = e + 1; st = null; } continue; }
-      const c = line[i];
-      if (c === '/' && line[i + 1] === '/') { toks.push([i, n, 'cm']); break; }
-      if (c === '/' && line[i + 1] === '*') { st = 'bc'; toks.push([i, i + 2, 'cm']); i += 2; continue; }
-      if (c === '`') { st = 'raw'; toks.push([i, i + 1, 'str']); i++; continue; }
-      if (c === '"' || c === "'") {
-        let j = i + 1;
-        while (j < n && line[j] !== c) { if (line[j] === '\\') j++; j++; }
-        toks.push([i, Math.min(j + 1, n), 'str']); i = j + 1; continue;
-      }
-      if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(line[i + 1] || ''))) {
-        const m = NUM_RE.exec(line.slice(i, i + 64)); const len = m ? m[0].length : 1;
-        toks.push([i, i + len, 'num']); i += len; continue;
-      }
-      if (isIdStart(c)) {
-        let j = i + 1;
-        while (j < n && isIdPart(line[j])) j++;
-        const w = line.slice(i, j);
-        let cls;
-        if (GO_KW.has(w)) cls = 'kw';
-        else if (GO_CONST.has(w)) cls = 'kw tk';
-        else if (GO_BT.has(w)) cls = 'bt tk';
-        else {
-          let k = j; while (line[k] === ' ') k++;
-          cls = (line[k] === '(' || line[k] === '[' && prev === 'func' || prev === 'func') ? 'fn tk' : 'id tk';
-        }
-        toks.push([i, j, cls]); prev = w; i = j; continue;
-      }
-      if (c !== ' ' && c !== '\t') prev = c;
-      i++;
-    }
-    out.push(toks);
-  }
-  return out;
-}
-
-const LANGS = {
-  js: { line: '//', block: true, q: '"\'`', kw: 'async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof interface let new of return static super switch this throw try type typeof var void while with yield enum implements private public protected readonly as declare namespace abstract keyof never unknown true false null undefined' },
-  py: { line: '#', q: '"\'', kw: 'and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None self' },
-  sh: { line: '#', q: '"\'', kw: 'if then else elif fi for while do done case esac in function return local export set unset echo exit source' },
-  yaml: { line: '#', q: '"\'', kw: 'true false null yes no on off', keys: /^(\s*-?\s*)([A-Za-z0-9_.\-/"']+)(\s*:)(\s|$)/ },
-  toml: { line: '#', q: '"\'', kw: 'true false', keys: /^(\s*)([A-Za-z0-9_.\-"]+)(\s*=)/ },
-  proto: { line: '//', block: true, q: '"', kw: 'syntax package import option message service rpc returns stream repeated optional required enum oneof map reserved extend true false bool string bytes int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 double float' },
-  json: { q: '"', kw: 'true false null', jsonKeys: true },
-  sql: { line: '--', block: true, q: '\'"', kw: 'select from where and or not insert into values update set delete create table index alter drop add column primary key foreign references on join left right inner outer group by order having limit offset as null is in exists distinct case when then else end begin commit rollback default unique constraint if returning with union all text integer bigint boolean timestamp timestamptz uuid jsonb varchar', ci: true },
-  c: { line: '//', block: true, q: '"\'', kw: 'auto break case char const continue default do double else enum extern float for goto if inline int long register return short signed sizeof static struct switch typedef union unsigned void volatile while class namespace public private protected template typename using virtual bool true false nullptr new delete this' },
-  rs: { line: '//', block: true, q: '"', kw: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while' },
-  css: { line: null, block: true, q: '"\'', kw: '' },
-  make: { line: '#', q: '"\'', kw: 'ifeq ifneq ifdef ifndef else endif include define endef export' },
-  md: { md: true },
-  text: {},
-};
-
-function langOf(path) {
-  const b = basename(path).toLowerCase();
-  if (b.endsWith('.go')) return 'go';
-  if (/^(makefile|gnumakefile)$|\.mk$/.test(b)) return 'make';
-  if (/^dockerfile/.test(b) || /\.(sh|bash|zsh|env)$/.test(b) || b === '.envrc') return 'sh';
-  const ext = b.includes('.') ? b.slice(b.lastIndexOf('.') + 1) : '';
-  const map = { ts: 'js', tsx: 'js', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', java: 'c', kt: 'c', swift: 'c', cs: 'c', py: 'py', yml: 'yaml', yaml: 'yaml', toml: 'toml', ini: 'toml', proto: 'proto', json: 'json', sql: 'sql', c: 'c', h: 'c', cpp: 'c', cc: 'c', hpp: 'c', rs: 'rs', css: 'css', scss: 'css', md: 'md', markdown: 'md', mod: 'go.mod', work: 'go.mod', html: 'text' };
-  return map[ext] || 'text';
-}
-
-function lexGeneric(lines, lang) {
-  if (lang === 'go.mod') lang = 'gomod';
-  const L = lang === 'gomod' ? { line: '//', q: '"', kw: 'module go require replace exclude use toolchain retract' } : (LANGS[lang] || {});
-  const kw = new Set((L.kw || '').split(' ').filter(Boolean));
-  const out = [];
-  let inBlock = false, fence = false;
-  for (const line of lines) {
-    const toks = [];
-    const n = line.length;
-    if (L.md) {
-      if (/^\s*(```|~~~)/.test(line)) { fence = !fence; toks.push([0, n, 'str']); }
-      else if (fence) toks.push([0, n, 'str']);
-      else if (/^#{1,6}\s/.test(line)) toks.push([0, n, 'mdh']);
-      else { const re = /`[^`]+`|\[[^\]]*\]\([^)]*\)|\*\*[^*]+\*\*/g; let m; while ((m = re.exec(line))) toks.push([m.index, m.index + m[0].length, m[0][0] === '`' ? 'str' : m[0][0] === '[' ? 'fn' : 'kw']); }
-      out.push(toks); continue;
-    }
-    let i = 0;
-    if (L.keys && !inBlock) { const m = L.keys.exec(line); if (m) { toks.push([m[1].length, m[1].length + m[2].length, 'key']); i = m[1].length + m[2].length; } }
-    while (i < n) {
-      if (inBlock) { const e = line.indexOf('*/', i); if (e < 0) { toks.push([i, n, 'cm']); i = n; } else { toks.push([i, e + 2, 'cm']); i = e + 2; inBlock = false; } continue; }
-      const c = line[i];
-      if (L.line && line.startsWith(L.line, i) && (L.line !== '#' || i === 0 || /\s/.test(line[i - 1]))) { toks.push([i, n, 'cm']); break; }
-      if (L.block && c === '/' && line[i + 1] === '*') { inBlock = true; continue; }
-      if (L.q && L.q.includes(c)) {
-        let j = i + 1;
-        while (j < n && line[j] !== c) { if (line[j] === '\\') j++; j++; }
-        let k = j + 1; while (line[k] === ' ') k++;
-        toks.push([i, Math.min(j + 1, n), L.jsonKeys && line[k] === ':' ? 'key' : 'str']); i = j + 1; continue;
-      }
-      if (/[0-9]/.test(c) && (i === 0 || !isIdPart(line[i - 1]))) { const m = NUM_RE.exec(line.slice(i, i + 64)); const len = m ? m[0].length : 1; toks.push([i, i + len, 'num']); i += len; continue; }
-      if (isIdStart(c)) {
-        let j = i + 1; while (j < n && (isIdPart(line[j]) || line[j] === '-' && lang === 'css')) j++;
-        const w = line.slice(i, j);
-        if (kw.has(L.ci ? w.toLowerCase() : w)) toks.push([i, j, 'kw']);
-        else if (line[j] === '(' && lang !== 'sh' && lang !== 'make') toks.push([i, j, 'fn']);
-        i = j; continue;
-      }
-      i++;
-    }
-    out.push(toks);
-  }
-  return out;
-}
-
 // ---------------------------------------------------------------- state
+
+// LSP names the language server behind each language that has one (see langOf); those files get
+// semantic highlighting, navigation, usages and hover.
+const LSP = { go: 'gopls', kotlin: 'kotlin-lsp' };
 
 const S = {
   projects: [],
@@ -612,7 +491,7 @@ function newFileState(data) {
     caret: { line: 0, col: 0 }, wantCol: 0, hl: [], hlKey: '',
     el: null, inner: null, rowsEl: null, caretEl: null, stickyEl: null,
   };
-  f.lex = data.binary ? lines.map(() => []) : (lang === 'go' ? lexGo(lines) : lexGeneric(lines, lang));
+  f.lex = data.binary ? lines.map(() => []) : lex(lines, lang);
   f.indent = /^\t/m.test(data.content) ? 'Tab' : (/^ {2,}/m.test(data.content) ? '4 spaces' : 'Tab');
   return f;
 }
@@ -959,7 +838,7 @@ function loadFile(path) {
     const f = newFileState(data);
     buildEditor(f);
     S.files.set(path, f);
-    if (f.lang === 'go' && !f.binary) loadSemantic(f);
+    if (LSP[f.lang] && !f.binary) loadSemantic(f);
     return f;
   })();
   loading.set(path, pr);
@@ -997,7 +876,7 @@ async function reloadIfChanged(f) {
     f.caret.line = Math.min(f.caret.line, f.lines.length - 1);
     renderRows(f);
     if (f.mdEl) renderMarkdownPreview(f);
-    if (f.lang === 'go') loadSemantic(f);
+    if (LSP[f.lang]) loadSemantic(f);
     scheduleChanges();
   } catch { /* ignore */ } finally { f.checking = false; }
 }
@@ -1228,7 +1107,7 @@ async function loadHighlights(f) {
   const key = w ? `${w.line}:${w.start}` : '';
   if (key === f.hlKey) return;
   f.hlKey = key;
-  if (!w || f.lang !== 'go') { f.hl = []; renderHighlights(f); return; }
+  if (!w || !LSP[f.lang]) { f.hl = []; renderHighlights(f); return; }
   try {
     const res = await api('highlights', { project: S.pid, path: f.path, line: w.line, char: w.start });
     if (f.hlKey !== key) return;
@@ -1361,7 +1240,7 @@ function attachEditorEvents(f) {
     if (tk !== hoverEl) {
       hoverEl = tk;
       clearTimeout(hoverTimer);
-      if (tk && f.lang === 'go') hoverTimer = setTimeout(() => showHover(f, tk), e.ctrlKey ? 250 : 650);
+      if (tk && LSP[f.lang]) hoverTimer = setTimeout(() => showHover(f, tk), e.ctrlKey ? 250 : 650);
       else if (!e.target.closest('#popup')) schedulePopupHide();
     }
   });
@@ -1563,10 +1442,10 @@ window.addEventListener('popstate', async e => {
 async function goToDeclaration(f, line, col) {
   const w = wordAt(f, line, col);
   if (!w) return;
-  if (f.lang !== 'go') { toast('Navigation is available in Go files'); return; }
+  if (!LSP[f.lang]) { toast('Navigation is available in Go and Kotlin files'); return; }
   let locs;
   try { locs = await api('definition', { project: S.pid, path: f.path, line, char: w.start }); }
-  catch (e) { toast('gopls: ' + e.message); return; }
+  catch (e) { toast(LSP[f.lang] + ': ' + e.message); return; }
   if (!locs.length) { toast(`Cannot find declaration to go to`); return; }
   const d = locs[0];
   if (d.path === f.path && d.line === line && d.char <= w.start && w.start <= d.endChar) {
@@ -1579,10 +1458,10 @@ async function goToDeclaration(f, line, col) {
 
 async function goToImplementation(f) {
   const w = wordAt(f, f.caret.line, f.caret.col);
-  if (!w || f.lang !== 'go') return;
+  if (!w || !LSP[f.lang]) return;
   let locs;
   try { locs = await api('implementation', { project: S.pid, path: f.path, line: w.line, char: w.start }); }
-  catch (e) { toast('gopls: ' + e.message); return; }
+  catch (e) { toast(LSP[f.lang] + ': ' + e.message); return; }
   if (!locs.length) { toast('No implementations found'); return; }
   if (locs.length === 1) { const d = locs[0]; openFile(d.path, { line: d.line, col: d.char, center: true, target: d }); return; }
   showLocations(`Implementations of <code>${esc(w.word)}</code>`, locs);
@@ -1592,13 +1471,13 @@ let usagesSeq = 0;
 async function showUsages(f, line, col) {
   const w = wordAt(f, line, col);
   if (!w) { toast('Place the caret on a symbol to find its usages'); return; }
-  if (f.lang !== 'go') { toast('Usages are available in Go files'); return; }
+  if (!LSP[f.lang]) { toast('Usages are available in Go and Kotlin files'); return; }
   const seq = ++usagesSeq;
   const title = `Usages of <code>${esc(w.word)}</code>`;
   const pending = setTimeout(() => { if (seq === usagesSeq) openBottom(title, '<div class="bmsg"><span class="spin"></span>Searching…</div>', ''); }, 250);
   let locs;
   try { locs = await api('references', { project: S.pid, path: f.path, line: w.line, char: w.start }); }
-  catch (e) { clearTimeout(pending); if (seq === usagesSeq) { dismissUsages(); toast('gopls: ' + e.message); } return; }
+  catch (e) { clearTimeout(pending); if (seq === usagesSeq) { dismissUsages(); toast(LSP[f.lang] + ': ' + e.message); } return; }
   clearTimeout(pending);
   if (seq !== usagesSeq) return;
   const others = locs.filter(l => !(l.path === f.path && l.line === w.line && l.char === w.start));
@@ -1734,7 +1613,7 @@ function showOldCode(f, line) {
   if (!c) { toast('No change at the caret'); return; }
   if (!c.old || !c.old.length) { toast('New lines, there is no old code'); return; }
   const lines = c.old, from = c.oldStart + 1, to = from + lines.length + (c.oldMore || 0) - 1;
-  const fake = { lines, lex: f.lang === 'go' ? lexGo(lines) : lexGeneric(lines, f.lang), sem: null, hints: null };
+  const fake = { lines, lex: lex(lines, f.lang), sem: null, hints: null };
   const p = $('#popup');
   p.innerHTML = `<div class="old-head">${c.kind === 'del' ? 'Deleted' : 'Before'}, in ${esc(S.changes.base)} (line${to > from ? `s ${from}-${to}` : ' ' + from})</div>` +
     `<div class="old-code">${lines.map((_, j) => `<div class="orow"><span class="ono">${from + j}</span><span>${lineHTML(fake, j)}</span></div>`).join('')}` +
@@ -1778,7 +1657,7 @@ function renderMarkdown(md) {
     } else if (i % 3 === 2) {
       const lines = parts[i].replace(/\n$/, '').split('\n');
       const lang = parts[i - 1] || 'go';
-      const fake = { lines, lex: lang === 'go' ? lexGo(lines) : lines.map(() => []), sem: null, hints: null };
+      const fake = { lines, lex: lang === 'go' || lang === 'kotlin' ? lex(lines, lang) : lines.map(() => []), sem: null, hints: null };
       out += '<pre>' + lines.map((_, j) => lineHTML(fake, j)).join('\n') + '</pre>';
     }
   }
@@ -1901,7 +1780,7 @@ const MD_MODES = [
   { id: 'split', title: 'Side by side', icon: '<svg viewBox="0 0 16 16" width="14" height="14"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 3v10" stroke="currentColor" stroke-width="1.2"/></svg>' },
   { id: 'preview', title: 'Rendered', icon: '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M1.5 8S3.9 3.5 8 3.5 14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>' },
 ];
-const FENCE_LANGS = { go: 'go', golang: 'go', js: 'js', javascript: 'js', ts: 'js', typescript: 'js', jsx: 'js', tsx: 'js', json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml', ini: 'toml', py: 'py', python: 'py', sh: 'sh', bash: 'sh', shell: 'sh', zsh: 'sh', console: 'sh', dockerfile: 'sh', sql: 'sql', c: 'c', cpp: 'c', 'c++': 'c', java: 'c', kotlin: 'c', swift: 'c', cs: 'c', csharp: 'c', rust: 'rs', rs: 'rs', css: 'css', scss: 'css', proto: 'proto', protobuf: 'proto', make: 'make', makefile: 'make', md: 'md', markdown: 'md', gomod: 'go.mod' };
+const FENCE_LANGS = { go: 'go', golang: 'go', js: 'js', javascript: 'js', ts: 'js', typescript: 'js', jsx: 'js', tsx: 'js', json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml', ini: 'toml', py: 'py', python: 'py', sh: 'sh', bash: 'sh', shell: 'sh', zsh: 'sh', console: 'sh', dockerfile: 'sh', sql: 'sql', c: 'c', cpp: 'c', 'c++': 'c', java: 'c', kotlin: 'kotlin', kt: 'kotlin', kts: 'kotlin', swift: 'c', cs: 'c', csharp: 'c', rust: 'rs', rs: 'rs', css: 'css', scss: 'css', proto: 'proto', protobuf: 'proto', make: 'make', makefile: 'make', md: 'md', markdown: 'md', gomod: 'go.mod' };
 
 function buildMarkdownPreview(f) {
   f.mdMode = store.get('mdMode', 'split');
@@ -1971,7 +1850,7 @@ function highlightFence(code, lang) {
   const key = FENCE_LANGS[lang];
   if (!key) return esc(code);
   const lines = code.split('\n');
-  const fake = { lines, lex: key === 'go' ? lexGo(lines) : lexGeneric(lines, key), sem: null, hints: null };
+  const fake = { lines, lex: lex(lines, key), sem: null, hints: null };
   return lines.map((_, j) => lineHTML(fake, j)).join('\n');
 }
 
@@ -2375,11 +2254,11 @@ function openFinder(mode = 'files') {
       });
       sel = 0; render();
     } else if (mode === 'symbols') {
-      if (!raw) { items = []; render('Type to search symbols across the workspace (needs gopls)'); return; }
+      if (!raw) { items = []; render('Type to search symbols across the workspace (needs a language server)'); return; }
       clearTimeout(timer);
       timer = setTimeout(async () => {
         render('<span class="spin"></span>Searching…');
-        const r = await api('wsymbols', { project: p.id, q: raw }).catch(e => { if (my === seq) render(esc(e.message)); return null; });
+        const r = await api('wsymbols', { project: p.id, q: raw, lang: activeLang() }).catch(e => { if (my === seq) render(esc(e.message)); return null; });
         if (!r || my !== seq) return;
         const local = r.filter(x => x.path.startsWith(p.path + '/')), ext = r.filter(x => !x.path.startsWith(p.path + '/'));
         items = local.concat(ext).map(x => { const k = SYM_KIND[x.kind] || ['•', '#868A91']; return { icon: `<span class="sk" style="background:${k[1]}">${k[0]}</span>`, name: hiName(x.name, raw), sub: (x.container ? x.container + ' · ' : '') + x.rel, path: x.path, line: x.line, col: x.char }; });
@@ -2390,7 +2269,7 @@ function openFinder(mode = 'files') {
       if (!f) { items = []; render('No file open'); return; }
       const ql = raw.toLowerCase();
       items = (f.symbols || []).filter(s => !ql || fuzzy(s.name.toLowerCase(), ql)).map(s => { const k = SYM_KIND[s.kind] || ['•', '#868A91']; return { icon: `<span class="sk" style="background:${k[1]};margin-left:${s.depth * 14}px">${k[0]}</span>`, name: hiName(s.name, raw), sub: (s.detail || '').slice(0, 120), path: f.path, line: s.line, col: s.char }; });
-      sel = 0; render(f.symbols && f.symbols.length ? null : 'No symbols (gopls may still be loading)');
+      sel = 0; render(f.symbols && f.symbols.length ? null : `No symbols (${LSP[f.lang] || 'the language server'} may still be loading)`);
     }
   }
   const choose = (it) => {
@@ -2457,12 +2336,21 @@ async function pollStatus() {
     if (!first || st.index === 'ready') refreshTree(false);
     loadChanges(); // a commit or checkout changes the diff without touching any file
   }
-  if (prev.gopls && prev.gopls !== 'ready' && st.gopls === 'ready') {
-    for (const f of S.files.values()) if (f && f.lang === 'go' && (f.semFailed || !f.sem)) { f.semFailed = false; loadSemantic(f); }
+  const was = prev.lsp || {}, now = st.lsp || {};
+  for (const lang in now) {
+    if (!was[lang] || was[lang] === 'ready' || now[lang] !== 'ready') continue;
+    // A server that just finished loading has better answers: kotlin-lsp resolves nothing until its project import is done
+    for (const f of S.files.values()) if (f && f.lang === lang && (lang !== 'go' || f.semFailed || !f.sem)) { f.semFailed = false; loadSemantic(f); }
   }
   updateStatusBar();
-  const busy = st.index !== 'ready' || (st.gopls !== 'ready' && st.gopls !== 'stopped');
+  const busy = st.index !== 'ready' || Object.values(now).some(v => v !== 'ready' && v !== 'stopped');
   statusTimer = setTimeout(pollStatus, busy ? 1500 : 8000);
+}
+
+// activeLang is the language whose server the status bar and symbol search use: the open file's, or Go.
+function activeLang() {
+  const f = S.files.get(S.active);
+  return f && LSP[f.lang] ? f.lang : 'go';
 }
 
 function updateStatusBar() {
@@ -2482,14 +2370,15 @@ function updateStatusBar() {
     crumbs.innerHTML = parts.map((x, i) => (i === parts.length - 1 ? fileIcon(x) : '') + `<span>${esc(x)}</span>`).join('<span class="sep">›</span>') + (rel == null ? ` <span title="Read-only: outside the project">${ICON.lock}</span>` : '');
   } else crumbs.innerHTML = p ? esc(p.name) : '';
   const st = S.status || {};
-  const g = $('#sbGopls');
+  // The language server of the open file, gopls otherwise
+  const g = $('#sbLsp'), name = LSP[activeLang()], ls = (st.lsp || {})[activeLang()];
   let gtext = '', cls = '';
   if (st.index && st.index !== 'ready') { gtext = 'Indexing…'; cls = 'busy'; }
-  else if (st.gopls === 'ready') { gtext = 'gopls'; cls = 'ok'; }
-  else if (st.gopls && st.gopls.startsWith('error')) { gtext = st.gopls; cls = 'err'; }
-  else if (st.gopls && st.gopls !== 'stopped') { gtext = 'gopls: ' + st.gopls; cls = 'busy'; }
-  else if (st.gopls === 'stopped') { gtext = 'gopls idle'; }
-  g.textContent = gtext; g.title = gtext; g.className = 'sb-gopls ' + cls;
+  else if (ls === 'ready') { gtext = name; cls = 'ok'; }
+  else if (ls && ls.startsWith('error')) { gtext = name + ' ' + ls; cls = 'err'; }
+  else if (ls && ls !== 'stopped') { gtext = name + ': ' + ls; cls = 'busy'; }
+  else if (ls === 'stopped') { gtext = name + ' idle'; }
+  g.textContent = gtext; g.title = gtext; g.className = 'sb-lsp ' + cls;
   $('#tbStatus').textContent = st.files != null ? `${st.files.toLocaleString()} files indexed` : '';
 }
 

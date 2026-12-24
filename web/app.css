@@ -24,6 +24,7 @@
   --c-cm: #7A7E85;
   --c-fn: #56A8F5;
   --c-prop: #C77DBB;
+  --c-an: #B3AE60;
   --c-tparam: #16BAAC;
 }
 /* Dark-only app: the light-theme tokens intentionally equal the dark ones. */
@@ -177,12 +178,14 @@ kbd { font: 12px var(--ui-font); color: var(--text-dim); }
 .bt { color: var(--c-kw); }
 .mdh { color: var(--c-kw); font-weight: 600; }
 .key { color: var(--c-prop); }
+.an { color: var(--c-an); }
 .s-keyword { color: var(--c-kw); }
 .s-string { color: var(--c-str); }
 .s-number { color: var(--c-num); }
 .s-comment { color: var(--c-cm); }
 .s-function, .s-method { color: var(--c-fn); }
 .s-property, .s-enumMember { color: var(--c-prop); }
+.s-decorator { color: var(--c-an); }
 .s-variable.m-readonly { color: var(--c-prop); font-style: italic; }
 .s-variable.m-defaultLibrary { color: var(--c-kw); font-style: normal; }
 .s-type.m-defaultLibrary, .s-interface.m-defaultLibrary { color: var(--c-kw); }
@@ -281,12 +284,12 @@ kbd { font: 12px var(--ui-font); color: var(--text-dim); }
 .sb-crumbs .sep { color: var(--text-dimmer); }
 .sb-crumbs .ic { width: 14px; height: 14px; }
 .sb-right { display: flex; gap: 16px; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
-.sb-gopls { overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
+.sb-lsp { overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
 .sb-link { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); font-size: 12px; }
 .sb-link:hover { color: var(--text); }
-.sb-gopls.busy::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #E5C07B; margin-right: 6px; animation: blink 1s steps(1) infinite; }
-.sb-gopls.ok::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #5FB865; margin-right: 6px; }
-.sb-gopls.err { color: #F75464; }
+.sb-lsp.busy::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #E5C07B; margin-right: 6px; animation: blink 1s steps(1) infinite; }
+.sb-lsp.ok::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #5FB865; margin-right: 6px; }
+.sb-lsp.err { color: #F75464; }
 
 /* ---------- menus / popups ---------- */
 .menu { max-height: 75vh; overflow: auto; position: fixed; z-index: 50; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 5px; min-width: 260px; max-width: 520px; box-shadow: 0 8px 28px rgba(0,0,0,.5); }

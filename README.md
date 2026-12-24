@@ -4,7 +4,7 @@ A small, read-only, IntelliJ-style code browser for Go that runs in your browser
 
 ![codebrowse](docs/screenshot.png)
 
-It is a single Go binary with no dependencies outside the standard library. The frontend is embedded and written in plain JavaScript with no build step. The only third-party code is a vendored copy of Mermaid, which is loaded when a Markdown preview shows a diagram. All navigation comes from [gopls](https://pkg.go.dev/golang.org/x/tools/gopls), Go's language server, so go-to-definition and find-usages are type-accurate, including across modules in a `go.work` and into the standard library or module cache.
+It is a single Go binary with no dependencies outside the standard library. The frontend is embedded and written in plain JavaScript with no build step. The only third-party code is a vendored copy of Mermaid, which is loaded when a Markdown preview shows a diagram. Navigation comes from [gopls](https://pkg.go.dev/golang.org/x/tools/gopls), Go's language server (and from kotlin-lsp for Kotlin), so go-to-definition and find-usages are type-accurate, including across modules in a `go.work` and into the standard library or module cache.
 
 ## Features
 
@@ -57,6 +57,13 @@ It is a single Go binary with no dependencies outside the standard library. The 
 | [![Changes against main, with reviewed files checked off](docs/review-changes.png)](docs/review-changes.png) | [![The old code from main in a popup](docs/review-oldcode.png)](docs/review-oldcode.png) | [![The review menu: all or unreviewed changes, and review marks](docs/review-filter.png)](docs/review-filter.png) |
 
 Other file types (YAML, JS/TS, SQL, proto, …) get basic syntax highlighting but no navigation.
+
+**Kotlin** files get the same navigation as Go (go to declaration, usages, hover, file structure, symbol search, semantic highlighting) if [kotlin-lsp](https://github.com/Kotlin/kotlin-lsp), JetBrains' language server, is installed. It is still in alpha, so expect rough edges:
+  - Navigation needs a Gradle (or Maven) project. kotlin-lsp imports it when it starts, which runs Gradle in the project: the first time that downloads Gradle and the dependencies, and it creates `.gradle/` and `build/` directories there. Until the import is done (the status bar shows it), only the file structure and highlighting work.
+  - Gradle projects are found up to four levels below the project root, so a directory of repos works.
+  - Android projects need the Android SDK (`ANDROID_HOME`, or `~/Android/Sdk`) with the project's platform installed.
+  - In Android projects that use KSP, test sources (`src/test`, `src/androidTest`) have no navigation: kotlin-lsp cannot import their test components, so codebrowse leaves them out of the import.
+  - Go to declaration only works on the project's own code. Declarations in libraries live in jars, which codebrowse cannot show; hover works for them.
 
 When a project root holds several Go modules but no `go.work` (for example a directory of checked-out repos), codebrowse generates a `go.work` covering every module inside a git checkout. It points gopls at that file, so navigation and usages work across the repos.
 
@@ -124,6 +131,7 @@ The JSON is compressed (raw deflate + base64url), so a tour with 7 steps and sho
 - Linux with systemd (user services). macOS works if you run the binary directly.
 - Go 1.24+ and `git`.
 - gopls: `go install golang.org/x/tools/gopls@latest`.
+- Optional, for Kotlin: [kotlin-lsp](https://github.com/Kotlin/kotlin-lsp) as `kotlin-lsp` on the `PATH` or in `~/.local/bin` (unpack a release and link `bin/intellij-server` to that name). It brings its own Java.
 
 ## Install
 
@@ -176,6 +184,9 @@ Resource use:
   - At most 2 gopls processes run at once, each capped with `GOMEMLIMIT=2GiB`.
   - An idle gopls process exits after 45 minutes.
   - A large `go.work` can use 1-2 GB.
+- **kotlin-lsp:**
+  - Starts when you first open a Kotlin file, at most 2 at once, and exits after 45 minutes without use.
+  - Its JVM heap is capped at 2 GB by its own defaults; while it imports a project, a Gradle daemon runs next to it.
 
 ## Security
 
@@ -204,13 +215,15 @@ make restart                                                    # deploy to the 
 | `project.go` | Indexing, ignore rules, git branch/dirty status, fuzzy file search. |
 | `discover.go` | Project auto-discovery. |
 | `github.go` | GitHub pull requests: parse links, call the API, fetch and check out PRs as projects. |
-| `lsp.go` | A minimal LSP client for gopls (JSON-RPC over stdio). |
+| `lsp.go` | A minimal LSP client (JSON-RPC over stdio) and the language servers it runs: gopls and kotlin-lsp. |
+| `kotlin.go` | What kotlin-lsp needs to import a project: the Gradle projects below a root, the Android SDK, an init script. |
 | `gowork.go` | The generated `go.work` for directories of repos. |
 | `tour.go` | `codebrowse tour`: validates a walkthrough and prints its link. |
 | `web/` | The UI: `index.html`, `app.css`, `app.js`. |
 | `web/markdown.js` | The Markdown preview renderer and its HTML sanitizer. Tests are in `test/`. |
 | `web/projtree.js` | Groups the project list into the folder tree of the project menu. Tests are in `test/`. |
 | `web/review.js` | Change navigation and review marks. Tests are in `test/`. |
+| `web/lex.js` | Lexers for instant syntax highlighting (Go, Kotlin, generic). Tests are in `test/`. |
 | `web/vendor/` | Mermaid (MIT), vendored as a single file so diagrams render without internet access. |
 
 ## Instructions for Claude (AI coding agents)

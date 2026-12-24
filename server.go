@@ -25,11 +25,11 @@ import (
 )
 
 const (
-	maxFileSize    = 8 << 20
-	maxRawSize     = 32 << 20
-	maxGopls       = 2
-	goplsIdleLimit = 45 * time.Minute
-	cookieName     = "codebrowse"
+	maxFileSize     = 8 << 20
+	maxRawSize      = 32 << 20
+	maxServers      = 2 // Per language server
+	serverIdleLimit = 45 * time.Minute
+	cookieName      = "codebrowse"
 )
 
 // rawTypes are the file types /api/raw serves, so Markdown previews can show images. Anything
@@ -202,11 +202,7 @@ func textDocPos(path string, line, char int) map[string]any {
 	return map[string]any{"textDocument": map[string]any{"uri": pathToURI(path)}, "position": map[string]any{"line": line, "character": char}}
 }
 
-func isGoFile(path string) bool {
-	return strings.HasSuffix(path, ".go")
-}
-
-// lspFor returns the project's gopls and the validated path, or writes an error.
+// lspFor returns the project's language server for the file and the validated path, or writes an error.
 func (s *server) lspFor(w http.ResponseWriter, r *http.Request) (*lspClient, string, bool) {
 	p, err := s.project(r)
 	if err != nil {
@@ -218,7 +214,12 @@ func (s *server) lspFor(w http.ResponseWriter, r *http.Request) (*lspClient, str
 		httpErr(w, http.StatusForbidden, err)
 		return nil, "", false
 	}
-	l, err := p.gopls()
+	ls := serverFor(path)
+	if ls == nil {
+		httpErr(w, http.StatusBadRequest, fmt.Errorf("no language server for %s", filepath.Base(path)))
+		return nil, "", false
+	}
+	l, err := p.server(ls)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err)
 		return nil, "", false
@@ -402,12 +403,15 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, ver, n := p.status()
-	gs := "stopped"
-	if l := p.goplsIfRunning(); l != nil {
-		gs = l.status()
+	lsp := map[string]string{}
+	for _, ls := range langServers {
+		lsp[ls.lang] = "stopped"
+		if l := p.serverIfRunning(ls); l != nil {
+			lsp[ls.lang] = l.status()
+		}
 	}
 	g := p.rootGit()
-	writeJSON(w, map[string]any{"index": st, "version": ver, "files": n, "gopls": gs, "branch": g.Branch, "dirty": g.Dirty})
+	writeJSON(w, map[string]any{"index": st, "version": ver, "files": n, "lsp": lsp, "branch": g.Branch, "dirty": g.Dirty})
 }
 
 func (s *server) handleTree(w http.ResponseWriter, r *http.Request) {
@@ -603,10 +607,10 @@ func gitBranch(dir string) string {
 	}
 }
 
-// ---- gopls-backed endpoints ----
+// ---- language server endpoints ----
 
 func (s *server) handleSemantic(w http.ResponseWriter, r *http.Request) {
-	if !isGoFile(r.FormValue("path")) {
+	if serverFor(r.FormValue("path")) == nil {
 		writeJSON(w, map[string]any{})
 		return
 	}
@@ -627,7 +631,7 @@ func (s *server) handleSemantic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleHints(w http.ResponseWriter, r *http.Request) {
-	if !isGoFile(r.FormValue("path")) {
+	if serverFor(r.FormValue("path")) == nil {
 		writeJSON(w, []any{})
 		return
 	}
@@ -707,7 +711,7 @@ type docSymbol struct {
 }
 
 func (s *server) handleSymbols(w http.ResponseWriter, r *http.Request) {
-	if !isGoFile(r.FormValue("path")) {
+	if serverFor(r.FormValue("path")) == nil {
 		writeJSON(w, []any{})
 		return
 	}
@@ -765,7 +769,8 @@ func (s *server) parseLocations(p *project, raw json.RawMessage) []locOut {
 		if l.TargetURI != "" {
 			uri, rng = l.TargetURI, l.TargetSelectionRange
 		}
-		if uri == "" || rng == nil {
+		// Skip what is not a file: kotlin-lsp points into jars ("jar:///...!/X.class") for library code
+		if !strings.HasPrefix(uri, "file://") || rng == nil {
 			continue
 		}
 		path := uriToPath(uri)
@@ -907,7 +912,11 @@ func (s *server) handleWorkspaceSymbols(w http.ResponseWriter, r *http.Request) 
 		httpErr(w, http.StatusBadRequest, err)
 		return
 	}
-	l, err := p.gopls()
+	ls := serverByLang(r.FormValue("lang"))
+	if ls == nil {
+		ls = goServer
+	}
+	l, err := p.server(ls)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err)
 		return
@@ -932,7 +941,7 @@ func (s *server) handleWorkspaceSymbols(w http.ResponseWriter, r *http.Request) 
 	}
 	res := []symOut{}
 	for _, sym := range raw {
-		if sym.Location.Range == nil {
+		if sym.Location.Range == nil || !strings.HasPrefix(sym.Location.URI, "file://") {
 			continue
 		}
 		path := uriToPath(sym.Location.URI)
@@ -944,43 +953,47 @@ func (s *server) handleWorkspaceSymbols(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, res)
 }
 
-// ---- gopls lifecycle ----
+// ---- language server lifecycle ----
 
-// limitGopls stops the least recently used gopls instances beyond maxGopls.
-func (s *server) limitGopls(keep *project) {
+// limitServers stops the least recently used instances of ls beyond maxServers.
+func (s *server) limitServers(keep *project, ls *langServer) {
 	s.mu.Lock()
-	var running []*project
+	var running []*lspClient
+	owner := map[*lspClient]*project{}
 	for _, p := range s.projects {
-		if p != keep && p.goplsIfRunning() != nil {
-			running = append(running, p)
+		if l := p.serverIfRunning(ls); p != keep && l != nil {
+			running = append(running, l)
+			owner[l] = p
 		}
 	}
 	s.mu.Unlock()
-	sort.Slice(running, func(i, j int) bool { return running[i].goplsIfRunning().idle() > running[j].goplsIfRunning().idle() })
-	for len(running) >= maxGopls {
-		running[0].stopGopls()
+	sort.Slice(running, func(i, j int) bool { return running[i].idle() > running[j].idle() })
+	for len(running) >= maxServers {
+		owner[running[0]].stopServer(ls)
 		running = running[1:]
 	}
 }
 
 func (s *server) reaper() {
 	for range time.Tick(time.Minute) {
-		s.mu.Lock()
-		var idle []*project
-		for _, p := range s.projects {
-			if l := p.goplsIfRunning(); l != nil && l.idle() > goplsIdleLimit {
-				idle = append(idle, p)
+		for _, ls := range langServers {
+			s.mu.Lock()
+			var idle []*project
+			for _, p := range s.projects {
+				if l := p.serverIfRunning(ls); l != nil && l.idle() > serverIdleLimit {
+					idle = append(idle, p)
+				}
 			}
-		}
-		s.mu.Unlock()
-		for _, p := range idle {
-			p.stopGopls()
+			s.mu.Unlock()
+			for _, p := range idle {
+				p.stopServer(ls)
+			}
 		}
 	}
 }
 
 func (s *server) handleHighlights(w http.ResponseWriter, r *http.Request) {
-	if !isGoFile(r.FormValue("path")) {
+	if serverFor(r.FormValue("path")) == nil {
 		writeJSON(w, []any{})
 		return
 	}

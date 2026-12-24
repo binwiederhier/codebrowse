@@ -6,10 +6,11 @@ The UI is plain JavaScript with no build step, embedded into the binary from `we
 | --- | --- |
 | `index.html` | The layout: top bar, project tree, tabs, editor area, bottom panel, status bar. |
 | `app.css` | IntelliJ "New UI" dark theme, editor rows, Markdown preview styles. |
-| `app.js` | Everything else: state, lexers, editor, navigation, walkthroughs, preview, zoom. |
+| `app.js` | Everything else: state, editor, navigation, walkthroughs, preview, zoom. |
 | `markdown.js` | The Markdown preview renderer and its HTML sanitizer (tested in `test/`). |
 | `projtree.js` | Groups projects into a folder tree for the project menu (tested in `test/`). |
 | `review.js` | Change stops, stepping between them and review marks (tested in `test/`). |
+| `lex.js` | The lexers behind instant syntax highlighting: Go, Kotlin and a table-driven generic one (tested in `test/`). |
 | `vendor/mermaid-*.min.js` | Mermaid, loaded on demand when a preview contains a diagram. |
 
 ## State
@@ -19,12 +20,14 @@ All UI state lives in one object, `S`, in `app.js`:
 | Field | Meaning |
 | --- | --- |
 | `projects`, `pid` | All projects, and the id of the open one. |
-| `files` | Open files by absolute path, each with its lines, lexer tokens, gopls data, caret and DOM nodes. |
+| `files` | Open files by absolute path, each with its lines, lexer tokens, language server data, caret and DOM nodes. |
 | `tabs`, `active`, `recent` | Tab order (max 20), the visible file, and recently opened files. |
 | `tree`, `expanded`, `treeSel` | Loaded directory listings and which folders are open. |
-| `status` | The last `/api/status` result (index and gopls state). |
+| `status` | The last `/api/status` result (index and language server state). |
 
-Tabs, carets, recent files and expanded folders are saved per project in `localStorage` (`saveSession`), so a reload restores the workspace. `/api/status` is polled every 1.5s while indexing or gopls is busy and every 8s otherwise; a new index version refreshes the tree, and gopls becoming ready retries files whose semantic highlighting had failed.
+Tabs, carets, recent files and expanded folders are saved per project in `localStorage` (`saveSession`), so a reload restores the workspace. `/api/status` is polled every 1.5s while indexing or a language server is busy and every 8s otherwise; a new index version refreshes the tree, and a language server becoming ready reloads the semantic highlighting of its files (for gopls only where it had failed; kotlin-lsp resolves nothing until its project import is done).
+
+The `LSP` table in `app.js` names the language server per language (`go`, `kotlin`). A file whose language is in it gets semantic highlighting, hints, navigation, usages and hover; the status bar shows the server of the open file.
 
 ## Opening a file
 
@@ -38,7 +41,7 @@ flowchart TD
   B --> MD{"Markdown?"}
   MD -- yes --> P["buildMarkdownPreview"]
   MD -- no --> GO
-  P --> GO{"Go file?"}
+  P --> GO{"Go or Kotlin file?"}
   GO -- yes --> S["loadSemantic: /api/semantic + /api/hints,<br/>then /api/symbols"]
   GO -- no --> A
   S --> A["activate: show the view, update tabs,<br/>status bar, breadcrumbs, tree selection"]
@@ -51,8 +54,8 @@ Each open file owns a `.fview` element in `#editorWrap`; only the active one is 
 
 A line's HTML (`lineHTML`) is built from up to three layers, later ones winning:
 
-1. **Lexer tokens**, available instantly: `lexGo` for Go, `lexGeneric` with a per-language table (`LANGS`) for everything else.
-2. **Semantic tokens** from gopls (`/api/semantic`), decoded into per-line spans with classes like `s-function m-definition`. Identifier spans get the `tk` class, which makes them Ctrl+Click targets.
+1. **Lexer tokens**, available instantly: `lexGo` for Go, `lexKotlin` for Kotlin, `lexGeneric` with a per-language table (`LANGS`) for everything else (`lex` in `lex.js` picks one).
+2. **Semantic tokens** from the language server (`/api/semantic`), decoded into per-line spans with classes like `s-function m-definition`. Identifier spans get the `tk` class, which makes them Ctrl+Click targets.
 3. **Inlay hints** (`/api/hints`), inserted as `.hint` spans before the character they belong to.
 
 Rows have a fixed height (`LH`, from the `--lh` CSS variable), so scrolling, the sticky function header and line math are simple multiplications. Columns are measured from the DOM (`domPos`, `posFromPoint`), so they stay correct with any font.
